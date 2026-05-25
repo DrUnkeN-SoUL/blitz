@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 
@@ -34,9 +34,17 @@ fn default_method() -> String { DFLT_METHOD.to_string() }
 fn default_timeout() -> f64 { DFLT_TIMEOUT }
 fn default_ws_msg() -> String { DFLT_WS_MSG.to_string() }
 
-#[derive(Parser, Clone)]
+#[derive(Parser)]
 #[command(name = "blitz", version, about = "HTTP & WebSocket stress tester")]
-struct Args {
+enum Cli {
+    #[command(about = "Run a stress test", alias = "r")]
+    Run(RunArgs),
+    #[command(about = "Install dependencies (tor, torsocks)")]
+    Install(InstallArgs),
+}
+
+#[derive(Parser, Clone)]
+struct RunArgs {
     #[arg(short = 'u', long)]
     url: Vec<String>,
     #[arg(long)]
@@ -71,6 +79,18 @@ struct Args {
     proxy: Vec<String>,
     #[arg(long)]
     proxy_rotate: bool,
+    #[arg(long)]
+    tor: bool,
+    #[arg(short = 'y', long)]
+    yes: bool,
+}
+
+#[derive(Parser, Clone)]
+struct InstallArgs {
+    #[arg()]
+    package: String,
+    #[arg(short = 'y', long)]
+    yes: bool,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -645,87 +665,267 @@ async fn run_single_test(test: TestConfig, global_stop: Arc<tokio::sync::Notify>
     s
 }
 
-#[tokio::main]
-async fn main() {
-    let args = Args::parse();
+fn tor_warning() {
+    println!();
+    println!("{}", c(&format!("{BOLD}{YELLOW}"), "\u{26a0}\u{fe0f}  TOR / ONION ROUTING"));
+    println!("{}", c(DIM, "Routing traffic through the Tor network has significant implications."));
+    println!();
+    println!("{}", c(BOLD, "  Side effects to be aware of:"));
+    println!("  {} Unstable latency  \u{2014} p95/p99 numbers become meaningless because Tor", c(RED, "\u{2716}"));
+    println!("                       routing changes constantly.");
+    println!("  {} Variable bandwidth \u{2014} bottleneck is often the Tor network, not your API.", c(RED, "\u{2716}"));
+    println!("  {} Shared exit nodes  \u{2014} noisy neighbors affect results.", c(RED, "\u{2716}"));
+    println!("  {} Rate limits/blocks \u{2014} many APIs, CDNs, and WAFs block Tor exits.", c(RED, "\u{2716}"));
+    println!("  {} WebSockets         \u{2014} long-lived connections can be unreliable over Tor.", c(RED, "\u{2716}"));
+    println!("  {} Not reproducible   \u{2014} same test today vs tomorrow can behave very differently.", c(RED, "\u{2716}"));
+    println!();
+    println!("{}", c(BOLD, "  When it is useful:"));
+    println!("  {} Test how your API behaves under real Tor/anonymized traffic.", c(GREEN, "\u{2714}"));
+    println!("  {} Verify rate-limiting and blocking logic against Tor exit nodes.", c(GREEN, "\u{2714}"));
+    println!("  {} Simulate users connecting from diverse, unpredictable IPs.", c(GREEN, "\u{2714}"));
+    println!("  {} Validate anonymity/privacy requirements for your service.", c(GREEN, "\u{2714}"));
+    println!();
+}
 
-    let global_stop = Arc::new(tokio::sync::Notify::new());
-    let global_stop_clone = global_stop.clone();
+fn check_tor_running() -> bool {
+    std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:9050".parse().unwrap(),
+        Duration::from_secs(2),
+    ).is_ok()
+}
 
-    tokio::spawn(async move {
-        tokio::signal::ctrl_c().await.ok();
-        global_stop_clone.notify_waiters();
-    });
+fn install_tor(yes: bool) {
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    println!("{} Detected: {os}/{arch}", c(&format!("{BOLD}{CYAN}"), "\u{1f310}"));
 
-    let mut results: Vec<(String, Summary)> = Vec::new();
+    let cmds: Vec<(&str, &str, &str)> = if os == "linux" {
+        let id = std::process::Command::new("sh")
+            .args(["-c", "cat /etc/os-release 2>/dev/null | grep -oP '(?<=^ID=).*' | tr -d '\"' || echo unknown"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
 
-    if let Some(config_path) = &args.config {
-        let content = match std::fs::read_to_string(config_path) {
-            Ok(c) => c,
-            Err(e) => { eprintln!("[blitz] Cannot read config: {e}"); std::process::exit(1); }
-        };
-        let cfg: ConfigFile = match serde_yaml::from_str(&content) {
-            Ok(c) => c,
-            Err(e) => { eprintln!("[blitz] Invalid config: {e}"); std::process::exit(1); }
-        };
-
-        if cfg.tests.is_empty() {
-            eprintln!("[blitz] No tests defined in config");
-            std::process::exit(1);
+        match id.as_str() {
+            "debian" | "ubuntu" | "pop" | "mint" | "kali" | "elementary" =>
+                vec![("apt-get update (refresh package index)", "apt",
+                       "apt-get update -qq"),
+                     ("apt-get install -y tor torsocks", "apt",
+                       "apt-get install -y tor torsocks")],
+            "fedora" | "rhel" | "centos" | "rocky" | "alma" =>
+                vec![("dnf install -y tor torsocks", "dnf",
+                       "dnf install -y tor torsocks")],
+            "arch" | "manjaro" | "endeavouros" =>
+                vec![("pacman -S --noconfirm tor torsocks", "pacman",
+                       "pacman -S --noconfirm tor torsocks")],
+            "alpine" =>
+                vec![("apk add tor torsocks", "apk",
+                       "apk add tor torsocks")],
+            "opensuse" | "suse" =>
+                vec![("zypper install -y tor torsocks", "zypper",
+                       "zypper install -y tor torsocks")],
+            "void" =>
+                vec![("xbps-install -y tor torsocks", "xbps-install",
+                       "xbps-install -y tor torsocks")],
+            "gentoo" =>
+                vec![("emerge net-vpn/tor net-proxy/torsocks", "emerge",
+                       "emerge net-vpn/tor net-proxy/torsocks")],
+            _ => vec![],
         }
-
-        for test in &cfg.tests {
-            if global_stop.notified().now_or_never().is_some() { break; }
-            let s = run_single_test(test.clone(), global_stop.clone()).await;
-            let name = test.name.clone().unwrap_or_else(|| test.url.clone());
-            results.push((name, s));
-            if cfg.exit_on_failure && results.last().map(|r| r.1.fail > 0).unwrap_or(false) {
-                println!("{}", c(RED, "\n[blitz] Test failed — exiting pipeline (exit_on_failure)"));
-                break;
-            }
-        }
-    } else if !args.url.is_empty() {
-        for url in &args.url {
-            if global_stop.notified().now_or_never().is_some() { break; }
-            let test = TestConfig {
-                url: url.clone(),
-                name: Some(url.clone()),
-                rpm: args.rpm.unwrap_or(DFLT_RPM),
-                duration: args.duration.unwrap_or(DFLT_DUR),
-                workers: args.workers.unwrap_or(DFLT_WORKERS),
-                method: args.method.clone().unwrap_or_else(|| DFLT_METHOD.into()),
-                body: args.body.clone(),
-                headers: {
-                    let mut h = HashMap::new();
-                    for header in &args.header {
-                        if let Some((k, v)) = header.split_once(':') {
-                            h.insert(k.trim().to_string(), v.trim().to_string());
-                        } else {
-                            eprintln!("[blitz] Bad header (missing colon): {header}");
-                            std::process::exit(1);
-                        }
-                    }
-                    h
-                },
-                mode: args.mode.clone(),
-                ws_message: args.ws_message.clone().unwrap_or_else(|| DFLT_WS_MSG.into()),
-                ws_persistent: args.ws_persistent,
-                timeout: args.timeout.unwrap_or(DFLT_TIMEOUT),
-                verbose: args.verbose,
-                no_dashboard: args.no_dashboard || args.url.len() > 1,
-                output: args.output.clone(),
-                proxies: args.proxy.clone(),
-                proxy_rotate: args.proxy_rotate,
-            };
-            let s = run_single_test(test, global_stop.clone()).await;
-            results.push((url.clone(), s));
-        }
+    } else if os == "macos" {
+        vec![("brew install tor torsocks", "brew", "brew install tor torsocks")]
     } else {
-        eprintln!("[blitz] Provide at least one --url or a --config file");
+        vec![]
+    };
+
+    if cmds.is_empty() {
+        eprintln!("{} Unsupported OS: {os}", c(RED, "\u{2717}"));
+        eprintln!("  Install Tor manually: https://www.torproject.org/download/");
         std::process::exit(1);
     }
 
-    if results.len() > 1 {
-        print_summary(&results);
+    println!();
+    println!("{}", c(BOLD, "  The following commands will be executed:"));
+    for (desc, _, _) in &cmds {
+        println!("    {}", c(YELLOW, desc));
+    }
+    println!();
+
+    if !yes {
+        let mut input = String::new();
+        print!("{} Continue? [Y/n] ", c(BOLD, "?"));
+        use std::io::Write;
+        std::io::stdout().flush().ok();
+        if let Ok(n) = std::io::stdin().read_line(&mut input) {
+            let trimmed = input.trim().to_lowercase();
+            if n > 0 && !trimmed.is_empty() && trimmed != "y" && trimmed != "yes" {
+                println!("{}", c(YELLOW, "Install cancelled."));
+                std::process::exit(0);
+            }
+        }
+    }
+
+    for (_, bin, cmd) in &cmds {
+        println!("  {} Running: {cmd}", c(CYAN, "\u{21b3}"));
+        let status = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status();
+
+        match status {
+            Ok(s) if s.success() => {
+                println!("  {} {} installed successfully", c(GREEN, "\u{2713}"), bin);
+            }
+            Ok(s) => {
+                eprintln!("  {} {} failed with exit code {:?}", c(RED, "\u{2717}"), bin, s.code());
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("  {} Failed to run {bin}: {e}", c(RED, "\u{2717}"));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    println!();
+    println!("{} Tor + torsocks installed.", c(GREEN, "\u{2713}"));
+    println!("  Start Tor with: {}", c(YELLOW, "sudo systemctl start tor  (or: tor &)"));
+    println!("  Then run:        {}", c(YELLOW, "blitz run --tor -u <url>"));
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+
+    match cli {
+        Cli::Run(args) => {
+            if args.tor {
+                tor_warning();
+                if !args.yes {
+                    let mut input = String::new();
+                    print!("{} Continue with Tor routing? [y/N] ", c(BOLD, "?"));
+                    use std::io::Write;
+                    std::io::stdout().flush().ok();
+                    std::io::stdin().read_line(&mut input).ok();
+                    if input.trim().to_lowercase() != "y" && input.trim().to_lowercase() != "yes" {
+                        println!("{}", c(YELLOW, "Tor routing cancelled."));
+                        std::process::exit(0);
+                    }
+                }
+
+                if !check_tor_running() {
+                    eprintln!("{} Tor does not appear to be running on 127.0.0.1:9050", c(RED, "\u{2717}"));
+                    eprintln!("  Install Tor: {}", c(YELLOW, "blitz install tor"));
+                    eprintln!("  Start Tor:   {}", c(YELLOW, "sudo systemctl start tor  (or: tor &)"));
+                    std::process::exit(1);
+                }
+                println!("{} Tor SOCKS proxy detected on 127.0.0.1:9050", c(GREEN, "\u{2713}"));
+            }
+
+            let global_stop = Arc::new(tokio::sync::Notify::new());
+            let global_stop_clone = global_stop.clone();
+
+            tokio::spawn(async move {
+                tokio::signal::ctrl_c().await.ok();
+                global_stop_clone.notify_waiters();
+            });
+
+            let mut results: Vec<(String, Summary)> = Vec::new();
+            let proxies = if args.tor {
+                let mut p = args.proxy.clone();
+                p.push("socks5://127.0.0.1:9050".into());
+                p
+            } else {
+                args.proxy.clone()
+            };
+
+            if let Some(config_path) = &args.config {
+                let content = match std::fs::read_to_string(config_path) {
+                    Ok(c) => c,
+                    Err(e) => { eprintln!("[blitz] Cannot read config: {e}"); std::process::exit(1); }
+                };
+                let cfg: ConfigFile = match serde_yaml::from_str(&content) {
+                    Ok(c) => c,
+                    Err(e) => { eprintln!("[blitz] Invalid config: {e}"); std::process::exit(1); }
+                };
+
+                if cfg.tests.is_empty() {
+                    eprintln!("[blitz] No tests defined in config");
+                    std::process::exit(1);
+                }
+
+                for test in &cfg.tests {
+                    if global_stop.notified().now_or_never().is_some() { break; }
+                    let mut test = test.clone();
+                    let name = test.name.clone().unwrap_or_else(|| test.url.clone());
+                    if args.tor {
+                        test.proxies.push("socks5://127.0.0.1:9050".into());
+                    }
+                    let s = run_single_test(test, global_stop.clone()).await;
+                    results.push((name, s));
+                    if cfg.exit_on_failure && results.last().map(|r| r.1.fail > 0).unwrap_or(false) {
+                        println!("{}", c(RED, "\n[blitz] Test failed — exiting pipeline (exit_on_failure)"));
+                        break;
+                    }
+                }
+            } else if !args.url.is_empty() {
+                for url in &args.url {
+                    if global_stop.notified().now_or_never().is_some() { break; }
+                    let test = TestConfig {
+                        url: url.clone(),
+                        name: Some(url.clone()),
+                        rpm: args.rpm.unwrap_or(DFLT_RPM),
+                        duration: args.duration.unwrap_or(DFLT_DUR),
+                        workers: args.workers.unwrap_or(DFLT_WORKERS),
+                        method: args.method.clone().unwrap_or_else(|| DFLT_METHOD.into()),
+                        body: args.body.clone(),
+                        headers: {
+                            let mut h = HashMap::new();
+                            for header in &args.header {
+                                if let Some((k, v)) = header.split_once(':') {
+                                    h.insert(k.trim().to_string(), v.trim().to_string());
+                                } else {
+                                    eprintln!("[blitz] Bad header (missing colon): {header}");
+                                    std::process::exit(1);
+                                }
+                            }
+                            h
+                        },
+                        mode: args.mode.clone(),
+                        ws_message: args.ws_message.clone().unwrap_or_else(|| DFLT_WS_MSG.into()),
+                        ws_persistent: args.ws_persistent,
+                        timeout: args.timeout.unwrap_or(DFLT_TIMEOUT),
+                        verbose: args.verbose,
+                        no_dashboard: args.no_dashboard || args.url.len() > 1,
+                        output: args.output.clone(),
+                        proxies: proxies.clone(),
+                        proxy_rotate: args.proxy_rotate,
+                    };
+                    let s = run_single_test(test, global_stop.clone()).await;
+                    results.push((url.clone(), s));
+                }
+            } else {
+                eprintln!("[blitz] Provide at least one --url or a --config file");
+                std::process::exit(1);
+            }
+
+            if results.len() > 1 {
+                print_summary(&results);
+            }
+        }
+        Cli::Install(install) => {
+            match install.package.to_lowercase().as_str() {
+                "tor" | "torsocks" => install_tor(install.yes),
+                other => {
+                    eprintln!("{} Unknown package: {other}", c(RED, "\u{2717}"));
+                    eprintln!("  Available: {}", c(YELLOW, "tor"));
+                    std::process::exit(1);
+                }
+            }
+        }
     }
 }
