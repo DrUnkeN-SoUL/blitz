@@ -6,7 +6,7 @@ Fire requests at your targets and watch real-time results in your terminal.
 ## Quick install
 
 ```bash
-curl -LO https://github.com/<user>/blitz/releases/latest/download/blitz
+curl -LO https://github.com/DrUnkeN-SoUL/blitz/releases/latest/download/blitz
 chmod +x blitz
 ./blitz --help
 ```
