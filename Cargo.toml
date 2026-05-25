@@ -10,7 +10,7 @@ repository = "https://github.com/DrUnkeN-SoUL/blitz"
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 tokio-tungstenite = { version = "0.21", features = ["__rustls-tls"] }
 futures-util = "0.3"
 http = "1"
