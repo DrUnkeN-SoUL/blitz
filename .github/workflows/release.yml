@@ -1,0 +1,49 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build static binary
+        run: |
+          docker build -t blitz-builder .
+          id=$(docker create blitz-builder)
+          docker cp "$id:/usr/local/bin/blitz" ./blitz
+          docker rm "$id"
+
+      - name: Check binary
+        run: |
+          file blitz
+          ls -lh blitz
+          ./blitz --version
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: blitz ${{ github.ref_name }}
+          body: |
+            ## blitz ${{ github.ref_name }}
+
+            Static binary for Linux x86_64. No dependencies — download and run.
+
+            ```bash
+            curl -LO https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/blitz
+            chmod +x blitz
+            ./blitz --help
+            ```
+          files: blitz
+          generate_release_notes: true

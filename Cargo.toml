@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["blitz contributors"]
 description = "HTTP & WebSocket stress tester — single static binary, no deps"
 license = "MIT"
-repository = "https://github.com/user/blitz"
+repository = "https://github.com/<user>/blitz"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

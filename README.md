@@ -6,7 +6,7 @@ Fire requests at your targets and watch real-time results in your terminal.
 ## Quick install
 
 ```bash
-curl -LO https://github.com/user/blitz/releases/latest/download/blitz
+curl -LO https://github.com/<user>/blitz/releases/latest/download/blitz
 chmod +x blitz
 ./blitz --help
 ```
@@ -106,3 +106,15 @@ cargo build --release
 ```
 
 The Docker build produces a fully static binary at `./blitz` (~3 MB).
+
+## CI/CD
+
+Push a tag matching `v*` to automatically build and create a GitHub Release:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The [release workflow](.github/workflows/release.yml) builds the static binary with Docker and uploads it to the release.  
+A [CI workflow](.github/workflows/ci.yml) runs on every push/PR to `main` to verify the build.
