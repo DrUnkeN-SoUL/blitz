@@ -1,0 +1,25 @@
+[package]
+name = "blitz"
+version = "0.1.0"
+edition = "2021"
+authors = ["blitz contributors"]
+description = "HTTP & WebSocket stress tester — single static binary, no deps"
+license = "MIT"
+repository = "https://github.com/user/blitz"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio-tungstenite = { version = "0.21", features = ["__rustls-tls"] }
+futures-util = "0.3"
+http = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

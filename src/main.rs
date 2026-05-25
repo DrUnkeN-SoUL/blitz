@@ -1,0 +1,687 @@
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clap::Parser;
+use futures_util::FutureExt;
+use serde::{Deserialize, Serialize};
+
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const RED: &str = "\x1b[91m";
+const GREEN: &str = "\x1b[92m";
+const YELLOW: &str = "\x1b[93m";
+const CYAN: &str = "\x1b[96m";
+const MAGENTA: &str = "\x1b[95m";
+
+fn c(color: &str, text: impl std::fmt::Display) -> String {
+    format!("{color}{text}{RESET}")
+}
+
+const DFLT_RPM: f64 = 60.0;
+const DFLT_DUR: f64 = 30.0;
+const DFLT_WORKERS: usize = 1;
+const DFLT_METHOD: &str = "GET";
+const DFLT_TIMEOUT: f64 = 10.0;
+const DFLT_WS_MSG: &str = r#"{"ping": 1}"#;
+
+fn default_rpm() -> f64 { DFLT_RPM }
+fn default_dur() -> f64 { DFLT_DUR }
+fn default_workers() -> usize { DFLT_WORKERS }
+fn default_method() -> String { DFLT_METHOD.to_string() }
+fn default_timeout() -> f64 { DFLT_TIMEOUT }
+fn default_ws_msg() -> String { DFLT_WS_MSG.to_string() }
+
+#[derive(Parser, Clone)]
+#[command(name = "blitz", version, about = "HTTP & WebSocket stress tester")]
+struct Args {
+    #[arg(short = 'u', long)]
+    url: Vec<String>,
+    #[arg(long)]
+    config: Option<String>,
+    #[arg(short = 'r', long)]
+    rpm: Option<f64>,
+    #[arg(short = 'd', long)]
+    duration: Option<f64>,
+    #[arg(short = 'w', long)]
+    workers: Option<usize>,
+    #[arg(short = 'm', long)]
+    method: Option<String>,
+    #[arg(short = 'b', long)]
+    body: Option<String>,
+    #[arg(short = 'H', long = "header")]
+    header: Vec<String>,
+    #[arg(long)]
+    mode: Option<String>,
+    #[arg(long)]
+    ws_message: Option<String>,
+    #[arg(long)]
+    ws_persistent: bool,
+    #[arg(long)]
+    timeout: Option<f64>,
+    #[arg(short = 'v', long)]
+    verbose: bool,
+    #[arg(short = 'o', long)]
+    output: Option<String>,
+    #[arg(long)]
+    no_dashboard: bool,
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct TestConfig {
+    url: String,
+    name: Option<String>,
+    #[serde(default = "default_rpm")]
+    rpm: f64,
+    #[serde(default = "default_dur")]
+    duration: f64,
+    #[serde(default = "default_workers")]
+    workers: usize,
+    #[serde(default = "default_method")]
+    method: String,
+    body: Option<String>,
+    #[serde(default)]
+    headers: HashMap<String, String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default = "default_ws_msg")]
+    ws_message: String,
+    #[serde(default)]
+    ws_persistent: bool,
+    #[serde(default = "default_timeout")]
+    timeout: f64,
+    #[serde(default)]
+    verbose: bool,
+    #[serde(default)]
+    no_dashboard: bool,
+    output: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConfigFile {
+    #[serde(default)]
+    tests: Vec<TestConfig>,
+    #[serde(default)]
+    exit_on_failure: bool,
+}
+
+#[derive(Default)]
+struct InnerStats {
+    sent: u64,
+    success: u64,
+    fail: u64,
+    latencies: VecDeque<f64>,
+    errors: HashMap<String, u64>,
+    status_codes: HashMap<u16, u64>,
+}
+
+struct SharedStats {
+    inner: Mutex<InnerStats>,
+    start: Instant,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    sent: u64,
+    success: u64,
+    fail: u64,
+    avg_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+    rps: f64,
+    errors: HashMap<String, u64>,
+    status_codes: HashMap<u16, u64>,
+}
+
+impl SharedStats {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(InnerStats::default()),
+            start: Instant::now(),
+        })
+    }
+
+    fn record(&self, ok: bool, lat: f64, label: &str, status: u16) {
+        let mut i = self.inner.lock().unwrap();
+        i.sent += 1;
+        if i.latencies.len() >= 10_000 {
+            i.latencies.pop_front();
+        }
+        i.latencies.push_back(lat);
+        if ok {
+            i.success += 1;
+        } else {
+            i.fail += 1;
+            *i.errors.entry(label.into()).or_insert(0) += 1;
+        }
+        if status > 0 {
+            *i.status_codes.entry(status).or_insert(0) += 1;
+        }
+    }
+
+    fn summary(&self) -> Summary {
+        let i = self.inner.lock().unwrap();
+        let mut v: Vec<f64> = i.latencies.iter().copied().collect();
+        v.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = v.len();
+        let avg = if n > 0 { v.iter().sum::<f64>() / n as f64 } else { 0.0 };
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let rps = if elapsed > 0.0 { i.sent as f64 / elapsed } else { 0.0 };
+
+        let pct = |p: f64| -> f64 {
+            if v.is_empty() { return 0.0; }
+            let idx = ((v.len() as f64 * p / 100.0) - 1.0).max(0.0) as usize;
+            v[idx.min(v.len() - 1)]
+        };
+
+        Summary {
+            sent: i.sent,
+            success: i.success,
+            fail: i.fail,
+            avg_ms: (avg * 100.0).round() / 100.0,
+            p50_ms: (pct(50.0) * 100.0).round() / 100.0,
+            p95_ms: (pct(95.0) * 100.0).round() / 100.0,
+            p99_ms: (pct(99.0) * 100.0).round() / 100.0,
+            min_ms: if n > 0 { (v[0] * 100.0).round() / 100.0 } else { 0.0 },
+            max_ms: if n > 0 { (v[n - 1] * 100.0).round() / 100.0 } else { 0.0 },
+            rps: (rps * 100.0).round() / 100.0,
+            errors: i.errors.clone(),
+            status_codes: i.status_codes.clone(),
+        }
+    }
+}
+
+async fn run_http(
+    id: usize,
+    url: String,
+    method: String,
+    headers: reqwest::header::HeaderMap,
+    body: Option<String>,
+    rpm: f64,
+    dur: f64,
+    to: f64,
+    verbose: bool,
+    stats: Arc<SharedStats>,
+    stop: Arc<tokio::sync::Notify>,
+) {
+    let interval = Duration::from_secs_f64(60.0 / rpm);
+    let deadline = Instant::now() + Duration::from_secs_f64(dur);
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs_f64(to))
+        .default_headers(headers)
+        .build()
+        .unwrap();
+
+    loop {
+        if Instant::now() >= deadline || stop.notified().now_or_never().is_some() {
+            break;
+        }
+
+        let m = match method.to_uppercase().as_str() {
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "DELETE" => reqwest::Method::DELETE,
+            "PATCH" => reqwest::Method::PATCH,
+            "HEAD" => reqwest::Method::HEAD,
+            "OPTIONS" => reqwest::Method::OPTIONS,
+            _ => {
+                stats.record(false, 0.0, "BadMethod", 0);
+                tokio::time::sleep(interval).await;
+                continue;
+            }
+        };
+
+        let t0 = Instant::now();
+        let req = client.request(m, &url);
+        let req = if let Some(ref b) = body { req.body(b.clone()) } else { req };
+
+        let (ok, label, status) = match req.send().await {
+            Ok(r) => {
+                let s = r.status().as_u16();
+                let ok = (200..400).contains(&s);
+                let _ = r.bytes().await;
+                (ok, if ok { String::new() } else { format!("HTTP {s}") }, s)
+            }
+            Err(e) => {
+                let lbl = if e.is_timeout() { "Timeout" }
+                    else if e.is_connect() { "ConnErr" }
+                    else if e.is_request() { "ReqErr" }
+                    else { "HttpErr" };
+                (false, lbl.to_string(), 0u16)
+            }
+        };
+
+        let lat = t0.elapsed().as_secs_f64() * 1000.0;
+        stats.record(ok, lat, &label, status);
+
+        if verbose {
+            let marker = if ok { c(GREEN, "\u{2713}") } else { c(RED, "\u{2717}") };
+            let suffix = if label.is_empty() { status.to_string() } else { label };
+            println!("  [{id:02}] {marker}  {lat:7.1}ms  {suffix}");
+        }
+
+        let slept = t0.elapsed();
+        if slept < interval {
+            tokio::time::sleep(interval - slept).await;
+        }
+    }
+}
+
+async fn run_ws(
+    id: usize,
+    url: String,
+    msg: String,
+    headers: Vec<(String, String)>,
+    rpm: f64,
+    dur: f64,
+    to: f64,
+    verbose: bool,
+    persistent: bool,
+    stats: Arc<SharedStats>,
+    stop: Arc<tokio::sync::Notify>,
+) {
+    let interval = Duration::from_secs_f64(60.0 / rpm);
+    let deadline = Instant::now() + Duration::from_secs_f64(dur);
+
+    async fn connect(
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >, String> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = url.into_client_request().map_err(|e| format!("{e}"))?;
+        for (k, v) in headers {
+            req.headers_mut().insert(
+                http::HeaderName::from_bytes(k.as_bytes()).map_err(|e| format!("{e}"))?,
+                http::HeaderValue::from_str(v).map_err(|e| format!("{e}"))?,
+            );
+        }
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| format!("{e}"))?;
+        Ok(ws)
+    }
+
+    async fn send_recv(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        msg: &str,
+        to: f64,
+    ) -> Result<f64, String> {
+        use futures_util::SinkExt;
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let t0 = Instant::now();
+        ws.send(Message::Text(msg.into())).await.map_err(|e| format!("SendErr({e})"))?;
+        match tokio::time::timeout(Duration::from_secs_f64(to), ws.next()).await {
+            Ok(Some(Ok(_))) => Ok(t0.elapsed().as_secs_f64() * 1000.0),
+            Ok(Some(Err(e))) => Err(format!("WS Closed({e})")),
+            Ok(None) => Err("WS Closed".into()),
+            Err(_) => Err("Timeout".into()),
+        }
+    }
+
+    if persistent {
+        while Instant::now() < deadline && stop.notified().now_or_never().is_none() {
+            match connect(&url, &headers).await {
+                Ok(mut ws) => {
+                    while Instant::now() < deadline && stop.notified().now_or_never().is_none() {
+                        let t0 = Instant::now();
+                        match send_recv(&mut ws, &msg, to).await {
+                            Ok(lat) => {
+                                stats.record(true, lat, "", 0);
+                                if verbose { println!("  [{id:02}] {}  {lat:7.1}ms  ws ok", c(GREEN, "\u{2713}")); }
+                            }
+                            Err(lbl) => {
+                                stats.record(false, 0.0, &lbl, 0);
+                                if verbose { println!("  [{id:02}] {}  {}ms  ws {lbl}", c(RED, "\u{2717}"), 0.0); }
+                                break;
+                            }
+                        }
+                        let slept = t0.elapsed();
+                        if slept < interval { tokio::time::sleep(interval - slept).await; }
+                    }
+                    let _ = ws.close(None).await;
+                }
+                Err(e) => {
+                    stats.record(false, 0.0, &format!("WS {e}"), 0);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    } else {
+        while Instant::now() < deadline && stop.notified().now_or_never().is_none() {
+            let t0 = Instant::now();
+            match connect(&url, &headers).await {
+                Ok(mut ws) => {
+                    match send_recv(&mut ws, &msg, to).await {
+                        Ok(lat) => {
+                            stats.record(true, lat, "", 0);
+                            if verbose { println!("  [{id:02}] {}  {lat:7.1}ms  ws ok", c(GREEN, "\u{2713}")); }
+                        }
+                        Err(lbl) => {
+                            stats.record(false, 0.0, &lbl, 0);
+                            if verbose { println!("  [{id:02}] {}  {}ms  ws {lbl}", c(RED, "\u{2717}"), 0.0); }
+                        }
+                    }
+                    let _ = ws.close(None).await;
+                }
+                Err(e) => {
+                    stats.record(false, 0.0, &format!("WS {e}"), 0);
+                    if verbose { println!("  [{id:02}] {}  {}ms  ws WS {e}", c(RED, "\u{2717}"), 0.0); }
+                }
+            }
+            let slept = t0.elapsed();
+            if slept < interval { tokio::time::sleep(interval - slept).await; }
+        }
+    }
+}
+
+fn bar(pct: f64, w: usize) -> String {
+    let filled = (w as f64 * pct.min(1.0)) as usize;
+    format!("{}{}", c(GREEN, "\u{2588}".repeat(filled)), c(DIM, "\u{2591}".repeat(w - filled)))
+}
+
+async fn live_display(stats: Arc<SharedStats>, dur: f64) {
+    let start = Instant::now();
+    loop {
+        let elapsed = start.elapsed().as_secs_f64();
+        if elapsed >= dur { break; }
+        let remaining = (dur - elapsed).max(0.0);
+        let s = stats.summary();
+        let total = s.sent;
+        let succ_rate = if total > 0 { s.success as f64 / total as f64 * 100.0 } else { 0.0 };
+
+        let mut lines = vec![
+            String::new(),
+            format!("  {}{}", c(&format!("{BOLD}{CYAN}"), "\u{26a1} BLITZ"), c(DIM, "\u{2500}".repeat(50))),
+            format!("  {}  {} / {:.0}s  ({} left)", bar(elapsed / dur, 32),
+                c(BOLD, format!("{elapsed:.1}s")), dur, c(YELLOW, format!("{remaining:.1}s"))),
+            String::new(),
+            format!("  {:<12}  sent={}  ok={}  fail={}  rate={}",
+                c(BOLD, "Requests"), c(CYAN, total), c(GREEN, s.success),
+                if s.fail > 0 { c(RED, s.fail) } else { c(DIM, s.fail) },
+                c(MAGENTA, format!("{succ_rate:.1}%"))),
+            format!("  {:<12}  {}  ({:.0} rpm)",
+                c(BOLD, "Throughput"), c(YELLOW, format!("{:.2} req/s", s.rps)), s.rps * 60.0),
+            String::new(),
+            format!("  {:<12}  avg={}  p50={}  p95={}  p99={}",
+                c(BOLD, "Latency"), c(CYAN, format!("{:.1}ms", s.avg_ms)),
+                c(CYAN, format!("{:.1}ms", s.p50_ms)),
+                c(YELLOW, format!("{:.1}ms", s.p95_ms)), c(RED, format!("{:.1}ms", s.p99_ms))),
+            format!("  {:<12}  min={:.1}ms  max={:.1}ms", c(BOLD, "Range"), s.min_ms, s.max_ms),
+        ];
+
+        if !s.status_codes.is_empty() {
+            let mut v: Vec<_> = s.status_codes.iter().collect();
+            v.sort_by_key(|(k, _)| **k);
+            let codes = v.iter().map(|(&k, &v)| {
+                let col = if (200..400).contains(&k) { GREEN } else { RED };
+                format!("{col}{k}{RESET}={v}")
+            }).collect::<Vec<_>>().join("  ");
+            lines.push(format!("  {:<12}  {}", c(BOLD, "HTTP codes"), codes));
+        }
+        if !s.errors.is_empty() {
+            let mut v: Vec<_> = s.errors.iter().collect();
+            v.sort_by(|a, b| b.1.cmp(a.1));
+            let errs = v.iter().map(|(k, &v)| format!("{RED}{k}{RESET}={v}")).collect::<Vec<_>>().join("  ");
+            lines.push(format!("  {:<12}  {}", c(BOLD, "Errors"), errs));
+        }
+        lines.push(c(DIM, format!("  {}", "\u{2500}".repeat(50))));
+
+        print!("\x1b[H\x1b[J{}", lines.join("\n"));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn print_report(test: &TestConfig, s: &Summary, mode: &str) {
+    let total = s.sent;
+    let succ_rate = if total > 0 { s.success as f64 / total as f64 * 100.0 } else { 0.0 };
+    println!();
+    println!("{}", c(&format!("{BOLD}{CYAN}"), "\u{2501}\u{2501}\u{2501}  BLITZ FINAL REPORT  \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}"));
+    if let Some(ref n) = test.name { println!("  Test       {}", c(BOLD, n)); }
+    println!("  Target     {}", test.url);
+    println!("  Mode       {}", mode.to_uppercase());
+    println!("  Workers    {}", test.workers);
+    println!("  RPM/worker {}   \u{2192}  total target RPM {}", test.rpm, test.rpm * test.workers as f64);
+    println!("  Duration   {:.0}s", test.duration);
+    println!();
+    println!("{}", c(BOLD, "  Results"));
+    println!("    Total sent   : {}", c(BOLD, total));
+    println!("    Success      : {}  ({succ_rate:.2}%)", c(GREEN, s.success));
+    let fail_col = if s.fail > 0 { RED } else { DIM };
+    println!("    Failed       : {}", c(fail_col, s.fail));
+    println!("    Actual RPS   : {}", c(YELLOW, s.rps));
+    println!("    Actual RPM   : {:.1}", s.rps * 60.0);
+    println!();
+    println!("{}", c(BOLD, "  Latency"));
+    println!("    min  : {:.2} ms", s.min_ms);
+    println!("    avg  : {:.2} ms", s.avg_ms);
+    println!("    p50  : {:.2} ms", s.p50_ms);
+    println!("    p95  : {:.2} ms", s.p95_ms);
+    println!("    p99  : {:.2} ms", s.p99_ms);
+    println!("    max  : {:.2} ms", s.max_ms);
+    if !s.status_codes.is_empty() {
+        println!();
+        println!("{}", c(BOLD, "  HTTP Status Codes"));
+        let mut codes: Vec<_> = s.status_codes.iter().collect();
+        codes.sort_by_key(|(k, _)| **k);
+        for (&code, &count) in &codes {
+            let col = if (200..400).contains(&code) { GREEN } else { RED };
+            println!("    {} : {}", c(col, code), count);
+        }
+    }
+    if !s.errors.is_empty() {
+        println!();
+        println!("{}", c(BOLD, "  Error Breakdown"));
+        let mut errs: Vec<_> = s.errors.iter().collect();
+        errs.sort_by(|a, b| b.1.cmp(a.1));
+        for (err, count) in &errs { println!("    {:<28} : {}", c(RED, err), count); }
+    }
+    if let Some(ref path) = test.output {
+        let out = serde_json::json!({
+            "config": { "url": test.url, "mode": mode, "workers": test.workers,
+                "rpm": test.rpm, "duration": test.duration, "timeout": test.timeout },
+            "stats": s,
+        });
+        if let Ok(f) = std::fs::File::create(path) {
+            serde_json::to_writer_pretty(f, &out).ok();
+            println!();
+            println!("  {} JSON report saved to {}", c(GREEN, "\u{2713}"), c(CYAN, path));
+        }
+    }
+    println!("{}", c(DIM, "\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}"));
+}
+
+fn print_summary(results: &[(String, Summary)]) {
+    println!();
+    println!("{}", c(&format!("{BOLD}{CYAN}"), "\u{2501}\u{2501}\u{2501}  BLITZ SUMMARY  \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}"));
+    println!("  {:<20}  {:<8}  {:>5}  {:>5}  {:>5}  {:>8}", "Test", "Status", "Sent", "OK", "Fail", "P95");
+    println!("  {}", c(DIM, "\u{2500}".repeat(60)));
+    for (name, s) in results {
+        let pass = s.fail == 0;
+        let status = if pass { c(GREEN, "\u{2713} PASS") } else { c(RED, "\u{2717} FAIL") };
+        let p95 = if s.sent > 0 { format!("{:.0}ms", s.p95_ms) } else { "-".into() };
+        println!("  {:<20}  {:<8}  {:>5}  {:>5}  {:>5}  {:>8}", name, status, s.sent, s.success, s.fail, p95);
+    }
+    println!("  {}", c(DIM, "\u{2500}".repeat(60)));
+    let total_sent: u64 = results.iter().map(|r| r.1.sent).sum();
+    let total_ok: u64 = results.iter().map(|r| r.1.success).sum();
+    let total_fail: u64 = results.iter().map(|r| r.1.fail).sum();
+    println!("  {:<20}  {:<8}  {:>5}  {:>5}  {:>5}", "TOTAL", "", total_sent, total_ok, total_fail);
+    println!("{}", c(DIM, "\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}"));
+}
+
+async fn run_single_test(test: TestConfig, global_stop: Arc<tokio::sync::Notify>) -> Summary {
+    let mode = test.mode.clone()
+        .unwrap_or_else(|| if test.url.starts_with("ws") { "ws".into() } else { "http".into() });
+
+    let mut http_headers = reqwest::header::HeaderMap::new();
+    let mut ws_headers: Vec<(String, String)> = Vec::new();
+
+    if mode == "http" {
+        for (k, v) in &test.headers {
+            http_headers.insert(
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                reqwest::header::HeaderValue::from_str(v).unwrap(),
+            );
+            ws_headers.push((k.clone(), v.clone()));
+        }
+    } else {
+        for (k, v) in &test.headers {
+            ws_headers.push((k.clone(), v.clone()));
+        }
+    }
+
+    let stats = SharedStats::new();
+    let stop = Arc::new(tokio::sync::Notify::new());
+
+    let name = test.name.clone().unwrap_or_else(|| test.url.clone());
+    println!("{} {}{}",
+        c(&format!("{BOLD}{CYAN}"), "\u{26a1}"),
+        c(BOLD, &name),
+        c(DIM, format!("  ({})", mode.to_uppercase())));
+    println!("   target={}  workers={}  rpm/worker={}  total-rpm={}  duration={}s  timeout={}s",
+        c(CYAN, &test.url),
+        c(CYAN, test.workers.to_string()),
+        c(CYAN, test.rpm.to_string()),
+        c(CYAN, (test.rpm * test.workers as f64).to_string()),
+        c(CYAN, (test.duration as u64).to_string()),
+        c(DIM, test.timeout.to_string()),
+    );
+    println!();
+
+    let mut handles = vec![];
+    for i in 0..test.workers {
+        let stats = stats.clone();
+        let stop = stop.clone();
+        let url = test.url.clone();
+        let method = test.method.clone();
+        let body = test.body.clone();
+        let ws_msg = test.ws_message.clone();
+        let hdrs = http_headers.clone();
+        let wshdrs = ws_headers.clone();
+        let m = mode.clone();
+
+        if m == "http" {
+            handles.push(tokio::spawn(run_http(i + 1, url, method, hdrs, body,
+                test.rpm, test.duration, test.timeout, test.verbose, stats, stop)));
+        } else {
+            handles.push(tokio::spawn(run_ws(i + 1, url, ws_msg, wshdrs,
+                test.rpm, test.duration, test.timeout, test.verbose, test.ws_persistent, stats, stop)));
+        }
+    }
+
+    let dash = if !test.no_dashboard && !test.verbose {
+        let stats = stats.clone();
+        Some(tokio::spawn(live_display(stats, test.duration)))
+    } else { None };
+
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs_f64(test.duration)) => {},
+        _ = global_stop.notified() => {
+            println!("{}", c(YELLOW, "\n[blitz] Interrupted \u{2014} wrapping up ..."));
+        }
+    }
+
+    stop.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    for h in &handles { h.abort(); }
+    if let Some(ref h) = dash { h.abort(); }
+    for h in handles { let _ = h.await; }
+    if let Some(h) = dash { let _ = h.await; }
+
+    let s = stats.summary();
+    print_report(&test, &s, &mode);
+    s
+}
+
+#[tokio::main]
+async fn main() {
+    let args = Args::parse();
+
+    let global_stop = Arc::new(tokio::sync::Notify::new());
+    let global_stop_clone = global_stop.clone();
+
+    tokio::spawn(async move {
+        tokio::signal::ctrl_c().await.ok();
+        global_stop_clone.notify_waiters();
+    });
+
+    let mut results: Vec<(String, Summary)> = Vec::new();
+
+    if let Some(config_path) = &args.config {
+        let content = match std::fs::read_to_string(config_path) {
+            Ok(c) => c,
+            Err(e) => { eprintln!("[blitz] Cannot read config: {e}"); std::process::exit(1); }
+        };
+        let cfg: ConfigFile = match serde_yaml::from_str(&content) {
+            Ok(c) => c,
+            Err(e) => { eprintln!("[blitz] Invalid config: {e}"); std::process::exit(1); }
+        };
+
+        if cfg.tests.is_empty() {
+            eprintln!("[blitz] No tests defined in config");
+            std::process::exit(1);
+        }
+
+        for test in &cfg.tests {
+            if global_stop.notified().now_or_never().is_some() { break; }
+            let s = run_single_test(test.clone(), global_stop.clone()).await;
+            let name = test.name.clone().unwrap_or_else(|| test.url.clone());
+            results.push((name, s));
+            if cfg.exit_on_failure && results.last().map(|r| r.1.fail > 0).unwrap_or(false) {
+                println!("{}", c(RED, "\n[blitz] Test failed — exiting pipeline (exit_on_failure)"));
+                break;
+            }
+        }
+    } else if !args.url.is_empty() {
+        for url in &args.url {
+            if global_stop.notified().now_or_never().is_some() { break; }
+            let test = TestConfig {
+                url: url.clone(),
+                name: Some(url.clone()),
+                rpm: args.rpm.unwrap_or(DFLT_RPM),
+                duration: args.duration.unwrap_or(DFLT_DUR),
+                workers: args.workers.unwrap_or(DFLT_WORKERS),
+                method: args.method.clone().unwrap_or_else(|| DFLT_METHOD.into()),
+                body: args.body.clone(),
+                headers: {
+                    let mut h = HashMap::new();
+                    for header in &args.header {
+                        if let Some((k, v)) = header.split_once(':') {
+                            h.insert(k.trim().to_string(), v.trim().to_string());
+                        } else {
+                            eprintln!("[blitz] Bad header (missing colon): {header}");
+                            std::process::exit(1);
+                        }
+                    }
+                    h
+                },
+                mode: args.mode.clone(),
+                ws_message: args.ws_message.clone().unwrap_or_else(|| DFLT_WS_MSG.into()),
+                ws_persistent: args.ws_persistent,
+                timeout: args.timeout.unwrap_or(DFLT_TIMEOUT),
+                verbose: args.verbose,
+                no_dashboard: args.no_dashboard || args.url.len() > 1,
+                output: args.output.clone(),
+            };
+            let s = run_single_test(test, global_stop.clone()).await;
+            results.push((url.clone(), s));
+        }
+    } else {
+        eprintln!("[blitz] Provide at least one --url or a --config file");
+        std::process::exit(1);
+    }
+
+    if results.len() > 1 {
+        print_summary(&results);
+    }
+}
