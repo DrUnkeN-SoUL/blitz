@@ -391,8 +391,7 @@ fn bar(pct: f64, w: usize) -> String {
 async fn live_display(stats: Arc<SharedStats>, dur: f64) {
     let start = Instant::now();
     loop {
-        let elapsed = start.elapsed().as_secs_f64();
-        if elapsed >= dur { break; }
+        let elapsed = start.elapsed().as_secs_f64().min(dur);
         let remaining = (dur - elapsed).max(0.0);
         let s = stats.summary();
         let total = s.sent;
@@ -436,6 +435,8 @@ async fn live_display(stats: Arc<SharedStats>, dur: f64) {
         lines.push(c(DIM, format!("  {}", "\u{2500}".repeat(50))));
 
         print!("\x1b[H\x1b[J{}", lines.join("\n"));
+
+        if elapsed >= dur { break; }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
