@@ -36,23 +36,42 @@ blitz --config tests.yaml
 blitz -u https://example.com -o results.json --no-dashboard
 ```
 
-## Config file
+## Config file (multi-test pipeline)
+
+Define multiple scenarios with per-test settings for CI/CD.
 
 ```yaml
-url: https://example.com
-rpm: 120
-duration: 60
-workers: 4
-method: POST
-body: '{"key": "value"}'
-headers:
-  Authorization: Bearer xxx
-  Content-Type: application/json
-mode: http
-timeout: 10
-verbose: false
-no_dashboard: false
+exit_on_failure: true
+
+tests:
+  - name: "Health Check"
+    url: "https://api.example.com/health"
+    method: GET
+    rpm: 60
+    duration: 10
+    workers: 2
+
+  - name: "Login"
+    url: "https://api.example.com/login"
+    method: POST
+    body: '{"user":"admin","pass":"secret"}'
+    headers:
+      Content-Type: application/json
+    rpm: 30
+    duration: 5
+    workers: 1
+
+  - name: "Dashboard"
+    url: "https://api.example.com/dashboard"
+    headers:
+      Authorization: "Bearer <token>"
+    rpm: 120
+    duration: 30
+    workers: 4
 ```
+
+Each test inherits no defaults — settings must be provided per-test.  
+A summary table with pass/fail status is printed at the end.
 
 ## CLI options
 
