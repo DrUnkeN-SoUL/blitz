@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,10 @@ struct Args {
     output: Option<String>,
     #[arg(long)]
     no_dashboard: bool,
+    #[arg(short = 'p', long)]
+    proxy: Vec<String>,
+    #[arg(long)]
+    proxy_rotate: bool,
 }
 
 #[derive(Deserialize, Clone, Default)]
@@ -96,6 +101,10 @@ struct TestConfig {
     #[serde(default)]
     no_dashboard: bool,
     output: Option<String>,
+    #[serde(default)]
+    proxies: Vec<String>,
+    #[serde(default)]
+    proxy_rotate: bool,
 }
 
 #[derive(Deserialize)]
@@ -207,15 +216,33 @@ async fn run_http(
     verbose: bool,
     stats: Arc<SharedStats>,
     stop: Arc<tokio::sync::Notify>,
+    proxies: Vec<String>,
+    proxy_rotate: bool,
 ) {
     let interval = Duration::from_secs_f64(60.0 / rpm);
     let deadline = Instant::now() + Duration::from_secs_f64(dur);
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs_f64(to))
-        .default_headers(headers)
-        .build()
-        .unwrap();
+
+    let make_client = |proxy_url: Option<&str>| {
+        let mut builder = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .timeout(Duration::from_secs_f64(to))
+            .default_headers(headers.clone());
+        if let Some(p) = proxy_url {
+            builder = builder.proxy(reqwest::Proxy::all(p).expect("invalid proxy URL"));
+        }
+        builder.build().unwrap()
+    };
+
+    let clients: Vec<reqwest::Client> = if proxies.is_empty() {
+        vec![make_client(None)]
+    } else if proxy_rotate {
+        proxies.iter().map(|p| make_client(Some(p))).collect()
+    } else {
+        let idx = (id - 1) % proxies.len();
+        vec![make_client(Some(&proxies[idx]))]
+    };
+
+    let req_idx = Arc::new(AtomicUsize::new(0));
 
     loop {
         if Instant::now() >= deadline || stop.notified().now_or_never().is_some() {
@@ -238,6 +265,12 @@ async fn run_http(
         };
 
         let t0 = Instant::now();
+        let client = if clients.len() == 1 {
+            &clients[0]
+        } else {
+            let idx = req_idx.fetch_add(1, Ordering::Relaxed) % clients.len();
+            &clients[idx]
+        };
         let req = client.request(m, &url);
         let req = if let Some(ref b) = body { req.body(b.clone()) } else { req };
 
@@ -285,6 +318,8 @@ async fn run_ws(
     persistent: bool,
     stats: Arc<SharedStats>,
     stop: Arc<tokio::sync::Notify>,
+    _proxies: Vec<String>,
+    _proxy_rotate: bool,
 ) {
     let interval = Duration::from_secs_f64(60.0 / rpm);
     let deadline = Instant::now() + Duration::from_secs_f64(dur);
@@ -556,6 +591,10 @@ async fn run_single_test(test: TestConfig, global_stop: Arc<tokio::sync::Notify>
         c(CYAN, (test.duration as u64).to_string()),
         c(DIM, test.timeout.to_string()),
     );
+    if !test.proxies.is_empty() {
+        let strat = if test.proxy_rotate { "per-request" } else { "per-worker" };
+        println!("   proxies={}  strategy={}", c(MAGENTA, test.proxies.join(", ")), c(YELLOW, strat));
+    }
     println!();
 
     let mut handles = vec![];
@@ -572,10 +611,12 @@ async fn run_single_test(test: TestConfig, global_stop: Arc<tokio::sync::Notify>
 
         if m == "http" {
             handles.push(tokio::spawn(run_http(i + 1, url, method, hdrs, body,
-                test.rpm, test.duration, test.timeout, test.verbose, stats, stop)));
+                test.rpm, test.duration, test.timeout, test.verbose, stats, stop,
+                test.proxies.clone(), test.proxy_rotate)));
         } else {
             handles.push(tokio::spawn(run_ws(i + 1, url, ws_msg, wshdrs,
-                test.rpm, test.duration, test.timeout, test.verbose, test.ws_persistent, stats, stop)));
+                test.rpm, test.duration, test.timeout, test.verbose, test.ws_persistent, stats, stop,
+                test.proxies.clone(), test.proxy_rotate)));
         }
     }
 
@@ -673,6 +714,8 @@ async fn main() {
                 verbose: args.verbose,
                 no_dashboard: args.no_dashboard || args.url.len() > 1,
                 output: args.output.clone(),
+                proxies: args.proxy.clone(),
+                proxy_rotate: args.proxy_rotate,
             };
             let s = run_single_test(test, global_stop.clone()).await;
             results.push((url.clone(), s));
